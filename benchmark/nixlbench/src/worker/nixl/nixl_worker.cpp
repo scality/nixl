@@ -490,6 +490,9 @@ xferBenchNixlWorker::xferBenchNixlWorker(const std::vector<std::string> &devices
             backend_params[name] = value;
         }
     }
+    for (const auto &[name, value] : xferBenchConfig::parsed_backend_params) {
+        backend_params[name] = value;
+    }
 
 #ifdef NIXLBENCH_DEVICE_API
     if (xferBenchConfig::use_device_api &&
