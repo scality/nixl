@@ -113,6 +113,7 @@
 #define XFERBENCH_BACKEND_INFINIA "INFINIA"
 #define XFERBENCH_BACKEND_DOCA_MEMOS "DOCA_MEMOS"
 #define XFERBENCH_BACKEND_DAOS "DAOS"
+#define XFERBENCH_BACKEND_REST "REST"
 
 // POSIX API types
 #define XFERBENCH_POSIX_API_AIO "AIO"
@@ -273,6 +274,7 @@ public:
     static uint64_t daos_max_inflight_per_queue;
     static uint64_t daos_submission_batch_size;
     static uint64_t daos_completion_batch_size;
+    static std::string rest_endpoint;
     static int hf3fs_iopool_size;
     static std::string gusli_client_name;
     static int gusli_max_simultaneous_requests;
@@ -496,6 +498,10 @@ public:
     getObjDaos(const std::string &name);
     static bool
     rmObjDaos(const std::string &name);
+    static bool
+    putObjRest(size_t buffer_size, const std::string &name);
+    static bool
+    rmObjRest(const std::string &name);
 
     static bool
     checkConsistency(std::vector<std::vector<xferBenchIOV>> &desc_lists);
