@@ -98,9 +98,9 @@ def _load_cuda_backend() -> str:
         )
     # ROCm version unknown, or only the legacy backend: use whatever backend is
     # installed.
-    backends = ("nixl_cu13", *rocm_backends, "nixl_rocm")
+    backends = ("nixl_cu13", *rocm_backends, "nixl_rocm", "nixl_cpu")
     if rocm is not None or detect_rocm():
-        backends = (*rocm_backends, "nixl_rocm", "nixl_cu13")
+        backends = (*rocm_backends, "nixl_rocm", "nixl_cu13", "nixl_cpu")
     for mod_name in backends:
         try:
             return importlib.import_module(mod_name).__name__
@@ -109,7 +109,7 @@ def _load_cuda_backend() -> str:
                 # Re-raise if the error is not about the module we're trying to import
                 raise
             continue
-    raise ImportError("No NIXL backend found (tried nixl_cu13, nixl_rocm)")
+    raise ImportError(f"No NIXL backend found (tried {', '.join(backends)})")
 
 
 _pkg = sys.modules[_load_cuda_backend()]
