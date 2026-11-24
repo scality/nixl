@@ -51,27 +51,25 @@ paramOr(const nixl_b_params_t *params, const std::string &key, const std::string
     return (it == params->end() || it->second.empty()) ? def : it->second;
 }
 
-/// Integer customParams value in [0, max], or def when absent. A malformed or
-/// out-of-range value is reported and replaced by def.
-unsigned long
-paramInRange(const nixl_b_params_t *params,
-             const std::string &key,
-             unsigned long max,
-             unsigned long def) {
+/// Integer customParams value in [0, max], or nullopt when absent. A malformed
+/// or out-of-range value is reported and treated as absent.
+std::optional<uint8_t>
+paramInRange(const nixl_b_params_t *params, const std::string &key, unsigned long max) {
     const std::string value = paramOr(params, key, "");
     if (value.empty()) {
-        return def;
+        return std::nullopt;
     }
     try {
         const unsigned long parsed = nixl::config::configTraits<unsigned long>::convert(value);
         if (parsed <= max) {
-            return parsed;
+            return static_cast<uint8_t>(parsed);
         }
     }
     catch (const std::runtime_error &) {
     }
-    NIXL_WARN << "Ignoring " << key << "=" << value << " (expected 0-" << max << "), using " << def;
-    return def;
+    NIXL_WARN << "Ignoring " << key << "=" << value << " (expected 0-" << max
+              << "), using the host's rdma_cm value";
+    return std::nullopt;
 }
 
 /// A DC access key in hex, with or without 0x ("0xffeeddcc" or "ffeeddcc").
@@ -315,9 +313,8 @@ nixlRestEngine::nixlRestEngine(const nixlBackendInitParams *init_params,
         }
     }
 
-    rdmaSl_ = static_cast<uint8_t>(paramInRange(params, "rdma_sl", 15, default_rdma_sl));
-    rdmaTrafficClass_ = static_cast<uint8_t>(
-        paramInRange(params, "rdma_traffic_class", 255, default_rdma_traffic_class));
+    rdmaSl_ = paramInRange(params, "rdma_sl", 15);
+    rdmaTrafficClass_ = paramInRange(params, "rdma_traffic_class", 255);
 
     const std::string nic_affinity = paramOr(params, "nic_affinity", "gpu");
     if (nic_affinity == "all") {

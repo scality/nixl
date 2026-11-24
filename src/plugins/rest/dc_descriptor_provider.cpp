@@ -21,6 +21,10 @@
 #include <dirent.h>
 #include <dlfcn.h>
 #include <limits.h>
+#include <netinet/in.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <rdma/rdma_user_cm.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -305,6 +309,190 @@ isIpv4MappedGid(const uint8_t raw[16]) {
     return memcmp(raw, prefix, 12) == 0;
 }
 
+constexpr int route_resolve_timeout_ms = 2000;
+
+/**
+ * A route query through the kernel's rdma_cm ABI.
+ *
+ * Not through librdmacm: it opens a verbs context for every device it resolves
+ * through and keeps it for the life of the process, so a provider that closed its
+ * own devices would still leave them open, which CRIU cannot checkpoint.
+ */
+class kernelRouteQuery {
+public:
+    kernelRouteQuery() : fd_(open("/dev/infiniband/rdma_cm", O_RDWR | O_CLOEXEC)) {}
+
+    ~kernelRouteQuery() {
+        if (hasId_) {
+            rdma_ucm_destroy_id cmd{};
+            rdma_ucm_destroy_id_resp resp{};
+            cmd.response = reinterpret_cast<uintptr_t>(&resp);
+            cmd.id = id_;
+            command(RDMA_USER_CM_CMD_DESTROY_ID, &cmd, sizeof(cmd), sizeof(resp));
+        }
+        if (fd_ >= 0) {
+            close(fd_);
+        }
+    }
+
+    kernelRouteQuery(const kernelRouteQuery &) = delete;
+    kernelRouteQuery &
+    operator=(const kernelRouteQuery &) = delete;
+
+    /// Resolve the route to `addr` from itself; false with errno set on failure.
+    bool
+    resolve(const sockaddr_storage &addr, int timeout_ms) {
+        if (fd_ < 0) {
+            return false;
+        }
+        rdma_ucm_create_id create{};
+        rdma_ucm_create_id_resp created{};
+        // The kernel drops the events of an id whose user context is 0.
+        create.uid = 1;
+        create.response = reinterpret_cast<uintptr_t>(&created);
+        create.ps = RDMA_PS_TCP;
+        create.qp_type = IBV_QPT_RC;
+        if (!command(RDMA_USER_CM_CMD_CREATE_ID, &create, sizeof(create), sizeof(created))) {
+            return false;
+        }
+        id_ = created.id;
+        hasId_ = true;
+
+        rdma_ucm_resolve_addr resolve_addr{};
+        resolve_addr.id = id_;
+        resolve_addr.timeout_ms = timeout_ms;
+        resolve_addr.dst_size = addr.ss_family == AF_INET ? sizeof(sockaddr_in) :
+                                                             sizeof(sockaddr_in6);
+        memcpy(&resolve_addr.dst_addr, &addr, resolve_addr.dst_size);
+        if (!command(RDMA_USER_CM_CMD_RESOLVE_ADDR, &resolve_addr, sizeof(resolve_addr), 0) ||
+            !awaitEvent(addr_resolved, timeout_ms)) {
+            return false;
+        }
+
+        rdma_ucm_resolve_route resolve_route{};
+        resolve_route.id = id_;
+        resolve_route.timeout_ms = timeout_ms;
+        return command(RDMA_USER_CM_CMD_RESOLVE_ROUTE,
+                       &resolve_route,
+                       sizeof(resolve_route),
+                       0) &&
+            awaitEvent(route_resolved, timeout_ms);
+    }
+
+    /// The resolved route; false with errno set on failure.
+    bool
+    route(rdma_ucm_query_route_resp &resp) {
+        rdma_ucm_query cmd{};
+        resp = {};
+        cmd.response = reinterpret_cast<uintptr_t>(&resp);
+        cmd.id = id_;
+        return command(RDMA_USER_CM_CMD_QUERY_ROUTE, &cmd, sizeof(cmd), sizeof(resp));
+    }
+
+private:
+    // enum rdma_cm_event_type, part of the kernel ABI.
+    static constexpr uint32_t addr_resolved = 0;
+    static constexpr uint32_t route_resolved = 2;
+
+    bool
+    command(uint32_t cmd, const void *body, uint16_t in, uint16_t out) {
+        std::vector<uint8_t> buf(sizeof(rdma_ucm_cmd_hdr) + in);
+        rdma_ucm_cmd_hdr hdr{cmd, in, out};
+        memcpy(buf.data(), &hdr, sizeof(hdr));
+        memcpy(buf.data() + sizeof(hdr), body, in);
+        return write(fd_, buf.data(), buf.size()) == static_cast<ssize_t>(buf.size());
+    }
+
+    bool
+    awaitEvent(uint32_t expected, int timeout_ms) {
+        // The kernel reports its own timeout as an error event; the poll bound
+        // only guards against one that never comes.
+        pollfd pfd{fd_, POLLIN, 0};
+        const int ready = poll(&pfd, 1, 2 * timeout_ms);
+        if (ready <= 0) {
+            if (ready == 0) {
+                errno = ETIMEDOUT;
+            }
+            return false;
+        }
+        rdma_ucm_get_event cmd{};
+        rdma_ucm_event_resp event{};
+        cmd.response = reinterpret_cast<uintptr_t>(&event);
+        if (!command(RDMA_USER_CM_CMD_GET_EVENT, &cmd, sizeof(cmd), sizeof(event))) {
+            return false;
+        }
+        if (event.event != expected) {
+            const auto status = static_cast<int32_t>(event.status);
+            errno = status < 0 ? -status : EHOSTUNREACH;
+            return false;
+        }
+        return true;
+    }
+
+    int fd_;
+    uint32_t id_ = 0;
+    bool hasId_ = false;
+};
+
+/**
+ * The SL and ToS rdma_cm gives RC traffic sent from GID gid_index of the DC
+ * port: cma_roce_tos of the port, and the VLAN egress map or DCB of the GID
+ * address's own interface. Zero on InfiniBand and when the route cannot be
+ * resolved.
+ */
+dcRoceQos
+hostQosForGid(ibv_context *ctx, uint8_t link_layer, int gid_index) {
+    dcRoceQos qos;
+    if (link_layer != IBV_LINK_LAYER_ETHERNET) {
+        return qos;
+    }
+    const char *dev_name = ibv_get_device_name(ctx->device);
+    ibv_gid gid;
+    if (ibv_query_gid(ctx, dc_port, gid_index, &gid) != 0) {
+        NIXL_WARN << "ibverbs_dc: cannot read GID " << gid_index << " of " << dev_name
+                  << ", using SL 0 and ToS 0";
+        return qos;
+    }
+
+    sockaddr_storage addr{};
+    if (isIpv4MappedGid(gid.raw)) {
+        auto *v4 = reinterpret_cast<sockaddr_in *>(&addr);
+        v4->sin_family = AF_INET;
+        memcpy(&v4->sin_addr, gid.raw + 12, 4);
+    } else {
+        auto *v6 = reinterpret_cast<sockaddr_in6 *>(&addr);
+        v6->sin6_family = AF_INET6;
+        memcpy(&v6->sin6_addr, gid.raw, 16);
+        if (IN6_IS_ADDR_LINKLOCAL(&v6->sin6_addr)) {
+            NIXL_WARN << "ibverbs_dc: GID " << gid_index << " of " << dev_name
+                      << " is link-local, using SL 0 and ToS 0";
+            return qos;
+        }
+    }
+
+    // A route to the address itself gets the same SL and ToS as one to a peer.
+    kernelRouteQuery query;
+    rdma_ucm_query_route_resp route;
+    if (!query.resolve(addr, route_resolve_timeout_ms) || !query.route(route)) {
+        NIXL_WARN << "ibverbs_dc: cannot resolve an RDMA route from GID " << gid_index << " of "
+                  << dev_name << " (" << strerror(errno) << "), using SL 0 and ToS 0";
+        return qos;
+    }
+    const int dev_index = ibv_get_device_index(ctx->device);
+    const bool same_device = dev_index >= 0 ?
+        route.ibdev_index == static_cast<uint32_t>(dev_index) :
+        route.node_guid == ibv_get_device_guid(ctx->device);
+    if (!same_device || route.port_num != dc_port || route.num_paths < 1) {
+        NIXL_WARN << "ibverbs_dc: RDMA route from GID " << gid_index << " of " << dev_name
+                  << " went through device index " << route.ibdev_index << " port "
+                  << (int)route.port_num << ", using SL 0 and ToS 0";
+        return qos;
+    }
+    qos.sl = route.ib_route[0].sl;
+    qos.trafficClass = route.ib_route[0].traffic_class;
+    return qos;
+}
+
 /**
  * Open the RDMA device for a NIC specifier, which is either an IPv4 address or an
  * RDMA device name (e.g. "mlx5_1"):
@@ -515,6 +703,14 @@ dcDescriptorProvider::setupNic(const std::string &nic_spec, uint64_t dc_key, nic
     // 4096 is the largest RDMA MTU; a 1500-byte Ethernet MTU makes the port's 1024.
     const ibv_mtu path_mtu =
         (port_attr.active_mtu < IBV_MTU_4096) ? port_attr.active_mtu : IBV_MTU_4096;
+    if (!sl_ || !trafficClass_) {
+        nic.qos = hostQosForGid(nic.ctx, port_attr.link_layer, nic.gidIndex);
+    }
+    nic.qos.sl = sl_.value_or(nic.qos.sl);
+    nic.qos.trafficClass = trafficClass_.value_or(nic.qos.trafficClass);
+    NIXL_INFO << "ibverbs_dc: NIC " << nic_spec << " (" << nic.devName << ") sends with RoCE SL "
+              << (int)nic.qos.sl << ", traffic class " << (int)nic.qos.trafficClass << " (DSCP "
+              << (nic.qos.trafficClass >> 2) << ")";
 
     for (int p = 0; p < nic.numLagPorts; p++) {
         ibv_qp_init_attr_ex qp_attr{};
@@ -556,12 +752,12 @@ dcDescriptorProvider::setupNic(const std::string &nic_spec, uint64_t dc_key, nic
         memset(&mod, 0, sizeof(mod));
         mod.qp_state = IBV_QPS_RTR;
         mod.path_mtu = path_mtu;
-        mod.ah_attr.sl = sl_;
+        mod.ah_attr.sl = nic.qos.sl;
         mod.ah_attr.port_num = dc_port;
         mod.ah_attr.is_global = 1;
         mod.ah_attr.grh.sgid_index = nic.gidIndex;
         mod.ah_attr.grh.hop_limit = 64;
-        mod.ah_attr.grh.traffic_class = trafficClass_;
+        mod.ah_attr.grh.traffic_class = nic.qos.trafficClass;
         mod.min_rnr_timer = 12;
         if (ibv_modify_qp(nic.dctQps[p],
                           &mod,
@@ -593,8 +789,8 @@ dcDescriptorProvider::setupNic(const std::string &nic_spec, uint64_t dc_key, nic
 
 dcDescriptorProvider::dcDescriptorProvider(const std::vector<std::string> &nics,
                                            uint64_t dc_key,
-                                           uint8_t sl,
-                                           uint8_t traffic_class,
+                                           std::optional<uint8_t> sl,
+                                           std::optional<uint8_t> traffic_class,
                                            bool gpu_nic_affinity)
     : sl_(sl),
       trafficClass_(traffic_class),
@@ -624,9 +820,8 @@ dcDescriptorProvider::dcDescriptorProvider(const std::vector<std::string> &nics,
     }
     connected_ = true;
     NIXL_INFO << "ibverbs_dc: DC transport ready across " << nics_.size() << " NIC(s), key=0x"
-              << std::hex << std::noshowbase << dc_key << std::dec << ", RoCE sl=" << (int)sl_
-              << " traffic_class=" << (int)trafficClass_ << " (DSCP " << (trafficClass_ >> 2)
-              << "), GPU memory uses " << (gpuNicAffinity_ ? "its affine NICs" : "every NIC");
+              << std::hex << std::noshowbase << dc_key << std::dec << ", GPU memory uses "
+              << (gpuNicAffinity_ ? "its affine NICs" : "every NIC");
 }
 
 dcDescriptorProvider::~dcDescriptorProvider() {
