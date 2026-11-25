@@ -84,7 +84,7 @@ The backend is created as `REST` and configured through its `customParams`.
 | Parameter | Default | Meaning |
 |---|---|---|
 | `dram_rdma` | `true` | Whether DRAM transfers use RDMA. With `false`, a DRAM READ uses a plain HTTP GET with nothing pinned: no MR, and no NIC list needed at all. A DRAM WRITE is refused, because there is no plain-HTTP upload. This is for callers whose host buffers hold metadata, where an `ibv_reg_mr` per rail costs more than the read itself. VRAM always uses RDMA. |
-| `split_size` | `8388608` (8 MiB) | Bytes per object request. A READ descriptor of any size is cut into requests of at most this, on boundaries aligned in the object's own offset space. Pieces past the end of a shorter object read nothing. WRITE is never split. `0` disables splitting. |
+| `split_size` | `0` (no splitting) | Bytes per object request. When non-zero, a READ descriptor of any size is cut into requests of at most this, on boundaries aligned in the object's own offset space. Pieces past the end of a shorter object read nothing. WRITE is never split. `0` disables splitting. Set it when one transfer saturates a NIC, to spread it over several (see [Multi-NIC](#multi-nic)). |
 
 **RDMA (optional)**
 
@@ -199,8 +199,14 @@ The connector opens one DC target per NIC. It registers each buffer on each NIC
 that the buffer can use (see below), with one memory region per NIC that covers
 the whole buffer. The NIC a request travels on is chosen when its RDMA descriptor
 is built, so consecutive requests against one buffer spread across the rails:
-each request goes to the NIC that has carried the fewest so far. With `split_size`,
-a single large READ descriptor is enough to reach every NIC.
+each request goes to the NIC that has carried the fewest so far.
+
+Without splitting, one READ descriptor is one request and so travels on one NIC.
+When the storage can serve a single transfer faster than one NIC carries it, set
+`split_size`: the descriptor is cut into several requests, which spread across
+the NICs the buffer can use, so a single READ that spans at least as many
+`split_size` pieces as the buffer has usable NICs uses all of them. For VRAM
+these are only the NICs affine to its GPU (see below).
 
 GPU memory uses only the NICs affine to its GPU: the ones sharing its PCIe
 switch when such a NIC exists, else every NIC on the GPU's NUMA node. GPU memory
@@ -312,8 +318,8 @@ This works around limits of the RDMA stack, explained in `dc_request_keys.h`:
 - **DC transport only**; there is no RC fallback.
 - The cuObject RDMA descriptor's SIZE field is 32 bits, so a single request is
   at most 4 GiB - 1 byte (0xFFFFFFFF == 4294967295).
-  A READ stays below it as long as `split_size` does; a WRITE, which is never
-  split, is limited to 4 GiB - 1 byte per descriptor.
+  A READ stays below it as long as a non-zero `split_size` does; an unsplit READ
+  or a WRITE, which is never split, is limited to 4 GiB - 1 byte per descriptor.
 - A WRITE creates or replaces the whole object; there is no partial-object
   write. Whether an existing key can be overwritten depends on the endpoint's
   configuration.

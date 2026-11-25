@@ -32,8 +32,8 @@
 constexpr uint64_t default_dc_key = 0xffeeddccULL;
 
 /// Default bytes per object request, overridable via the 'split_size' backend
-/// parameter (0 disables splitting).
-constexpr size_t default_split_size = 8 * 1024 * 1024;
+/// parameter. 0 disables splitting.
+constexpr size_t default_split_size = 0;
 
 /**
  * REST backend for the Scality AI Connector.
